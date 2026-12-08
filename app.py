@@ -6281,6 +6281,157 @@ async def api_admin_history(request):
     return aiohttp.web.json_response({"ok": True, "history": rows[:500]})
 
 
+
+
+# ==================== AUTHENTICATED FILE MANAGER ====================
+# By default, the manager is confined to this project directory. Set
+# FILE_MANAGER_ROOT to another directory only when you intentionally want
+# to expose that directory. Do not expose this server to the public Internet.
+from pathlib import Path as _Path
+FILE_MANAGER_ROOT = _Path(os.environ.get("FILE_MANAGER_ROOT", CURRENT_DIR)).resolve()
+FILE_MANAGER_MAX_UPLOAD = 50 * 1024 * 1024  # 50 MiB per file
+
+
+def _fm_admin(request):
+    user = _current_user(request)
+    return user if user and user.get("is_admin") else None
+
+
+def _fm_path(rel=""):
+    rel = str(rel or "").replace("\\", "/").strip()
+    candidate = (FILE_MANAGER_ROOT / rel).resolve()
+    try:
+        candidate.relative_to(FILE_MANAGER_ROOT)
+    except ValueError:
+        raise ValueError("Path is outside the allowed file-manager directory")
+    return candidate
+
+
+async def fm_page(request):
+    if not _fm_admin(request):
+        raise aiohttp.web.HTTPFound('/admin-panel')
+    page = _Path(TEMPLATES_DIR) / 'file_manager.html'
+    if not page.exists():
+        return aiohttp.web.Response(text='file_manager.html missing', status=404)
+    return aiohttp.web.FileResponse(page)
+
+
+async def fm_list(request):
+    if not _fm_admin(request):
+        return aiohttp.web.json_response({"ok": False, "error": "Admin login required"}, status=401)
+    try:
+        folder = _fm_path(request.query.get('path', ''))
+        if not folder.is_dir():
+            return aiohttp.web.json_response({"ok": False, "error": "Directory not found"}, status=404)
+        rows = []
+        for item in sorted(folder.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+            try:
+                resolved = item.resolve()
+                resolved.relative_to(FILE_MANAGER_ROOT)
+                st = item.stat()
+                rows.append({"name": item.name, "path": item.relative_to(FILE_MANAGER_ROOT).as_posix(),
+                             "type": "dir" if item.is_dir() else "file", "size": st.st_size,
+                             "modified": int(st.st_mtime), "readonly": item.name in {"app.py"}})
+            except (OSError, ValueError):
+                continue
+        return aiohttp.web.json_response({"ok": True, "root": str(FILE_MANAGER_ROOT),
+            "path": folder.relative_to(FILE_MANAGER_ROOT).as_posix() if folder != FILE_MANAGER_ROOT else "",
+            "parent": folder.parent.relative_to(FILE_MANAGER_ROOT).as_posix() if folder != FILE_MANAGER_ROOT else None,
+            "items": rows})
+    except ValueError as e:
+        return aiohttp.web.json_response({"ok": False, "error": str(e)}, status=400)
+
+
+async def fm_upload(request):
+    if not _fm_admin(request):
+        return aiohttp.web.json_response({"ok": False, "error": "Admin login required"}, status=401)
+    try:
+        folder = _fm_path(request.query.get('path', ''))
+        if not folder.is_dir():
+            raise ValueError('Destination directory not found')
+        reader = await request.multipart()
+        uploaded = []
+        async for part in reader:
+            if part.name != 'files' or not part.filename:
+                continue
+            name = _Path(part.filename.replace('\\', '/')).name
+            if name in {'', '.', '..', 'app.py'}:
+                continue
+            dest = _fm_path((folder / name).relative_to(FILE_MANAGER_ROOT).as_posix())
+            if dest.exists() and dest.is_dir():
+                continue
+            total = 0
+            with open(dest, 'wb') as out:
+                while True:
+                    chunk = await part.read_chunk(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > FILE_MANAGER_MAX_UPLOAD:
+                        out.close()
+                        dest.unlink(missing_ok=True)
+                        raise ValueError('Each upload is limited to 50 MiB')
+                    out.write(chunk)
+            uploaded.append(name)
+        return aiohttp.web.json_response({"ok": True, "uploaded": uploaded})
+    except ValueError as e:
+        return aiohttp.web.json_response({"ok": False, "error": str(e)}, status=400)
+
+
+async def fm_download(request):
+    if not _fm_admin(request):
+        raise aiohttp.web.HTTPUnauthorized()
+    try:
+        target = _fm_path(request.query.get('path', ''))
+        if not target.is_file():
+            raise aiohttp.web.HTTPNotFound()
+        return aiohttp.web.FileResponse(target, headers={"Content-Disposition": aiohttp.helpers.content_disposition_header('attachment', filename=target.name)})
+    except ValueError:
+        raise aiohttp.web.HTTPForbidden()
+
+
+async def fm_action(request):
+    if not _fm_admin(request):
+        return aiohttp.web.json_response({"ok": False, "error": "Admin login required"}, status=401)
+    try:
+        data = await request.json()
+        action = str(data.get('action', ''))
+        src = _fm_path(data.get('path', ''))
+        if action in {'delete', 'copy', 'move', 'rename'} and src.name == 'app.py':
+            raise ValueError('app.py is protected from file operations')
+        if action == 'mkdir':
+            name = _Path(str(data.get('name', '')).replace('\\', '/')).name
+            if not name or name in {'.', '..'}: raise ValueError('Folder name required')
+            (_fm_path((src / name).relative_to(FILE_MANAGER_ROOT).as_posix())).mkdir()
+        elif action == 'delete':
+            if src == FILE_MANAGER_ROOT or src.name == 'app.py': raise ValueError('This item is protected')
+            import shutil
+            if src.is_dir(): shutil.rmtree(src)
+            elif src.is_file(): src.unlink()
+            else: raise ValueError('Item not found')
+        elif action in {'copy', 'move', 'rename'}:
+            if src == FILE_MANAGER_ROOT or not src.exists(): raise ValueError('Source not found')
+            dest_rel = str(data.get('destination', '')).strip()
+            if action == 'rename':
+                new_name = _Path(str(data.get('name', '')).replace('\\', '/')).name
+                if not new_name or new_name in {'.', '..'}: raise ValueError('New name required')
+                dest = _fm_path((src.parent / new_name).relative_to(FILE_MANAGER_ROOT).as_posix())
+            else:
+                dest = _fm_path(dest_rel)
+            if dest == src or (src.is_dir() and src in dest.parents): raise ValueError('Invalid destination')
+            if dest.exists(): raise ValueError('Destination already exists')
+            import shutil
+            if action == 'copy':
+                shutil.copytree(src, dest) if src.is_dir() else shutil.copy2(src, dest)
+            else:
+                src.rename(dest)
+        else:
+            raise ValueError('Unknown action')
+        return aiohttp.web.json_response({"ok": True})
+    except (ValueError, OSError) as e:
+        return aiohttp.web.json_response({"ok": False, "error": str(e)}, status=400)
+
+
 # ==================== WEB APPLICATION INITIALIZATION ====================
 def create_web_app() -> aiohttp.web.Application:
     app = aiohttp.web.Application()
@@ -6296,6 +6447,13 @@ def create_web_app() -> aiohttp.web.Application:
     # Static assets
     if os.path.exists(ASSETS_DIR):
         app.router.add_static("/assets/", ASSETS_DIR, name="assets")
+
+    # Authenticated project file manager
+    app.router.add_get("/file-manager", fm_page)
+    app.router.add_get("/api/files/list", fm_list)
+    app.router.add_get("/api/files/download", fm_download)
+    app.router.add_post("/api/files/upload", fm_upload)
+    app.router.add_post("/api/files/action", fm_action)
 
     # REST APIs
     app.router.add_get("/api/ping", api_ping)
